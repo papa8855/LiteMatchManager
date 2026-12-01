@@ -166,6 +166,7 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
     private readonly List<string> _unreadyNamesCache = new(64);
     private readonly Dictionary<ulong, string> _playerPrimary = new(64);
     private readonly Dictionary<ulong, string> _playerSecondary = new(64);
+    private readonly Dictionary<ulong, bool> _playerLeftHanded = new(16);
     private readonly Dictionary<ulong, float> _pendingInitialReminders = new(64);
     private readonly List<ulong> _reminderRemoveCache = new(16);
     private readonly List<ulong> _joinTimeKeysCache = new(64);
@@ -670,6 +671,7 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
 
                 RemovePlayerClanTagCache(steamId);
                 _joinTeamCooldown.Remove(steamId);
+                _playerLeftHanded.Remove(steamId);
 
                 if (_isMatchLive && _readyPlayers.Contains(steamId))
                 {
@@ -870,6 +872,12 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
 
         RegisterEventHandler<EventPlayerDeath>((@event, info) =>
         {
+            if (@event.Userid is { IsValid: true, IsBot: false } victim &&
+                victim.PlayerPawn.Value is { IsValid: true } victimPawn)
+            {
+                _playerLeftHanded[victim.SteamID] = victimPawn.LeftHanded;
+            }
+
             if (Config.EloSettings.EloSystemEnabled)
             {
                 RecordEloKill(@event.Attacker, @event.Userid, @event.Headshot);
@@ -883,6 +891,15 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
 
         RegisterEventHandler<EventRoundEnd>((@event, info) =>
         {
+            foreach (var p in Utilities.GetPlayers())
+            {
+                if (p is { IsValid: true, IsBot: false, PawnIsAlive: true } &&
+                    p.PlayerPawn.Value is { IsValid: true } pPawn)
+                {
+                    _playerLeftHanded[p.SteamID] = pPawn.LeftHanded;
+                }
+            }
+
             if (_isMatchLive && !_isCountdownActive) Server.NextFrame(CheckPhaseWin);
             return HookResult.Continue;
         });
@@ -1727,6 +1744,12 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
                 ApplySmartLoadout(player, hasKnife, currentPri, currentSec, priCount, secCount, targetWarmupPri, targetWarmupSec);
                 if (_defaultWarmupArmor > 0) ApplySmartArmor(player, pawn, _defaultWarmupArmor);
             }
+
+            if (_playerLeftHanded.TryGetValue(steamId, out bool wantLeftHand) && pawn.LeftHanded != wantLeftHand)
+            {
+                pawn.LeftHanded = wantLeftHand;
+                Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bLeftHanded");
+            }
         });
 
         return HookResult.Continue;
@@ -1772,11 +1795,19 @@ public partial class LiteMatchManager : BasePlugin, IPluginConfig<LiteMatchConfi
 
             int currentArmor = pawn.ArmorValue;
             bool hasHelmet = pawn.ItemServices?.As<CCSPlayer_ItemServices>()?.HasHelmet ?? false;
+            bool wasLeftHand = pawn.LeftHanded;
+            _playerLeftHanded[player.SteamID] = wasLeftHand;
 
             player.RemoveWeapons();
             if (hasKnife) player.GiveNamedItem("weapon_knife");
             if (!string.IsNullOrEmpty(targetPri)) player.GiveNamedItem(targetPri);
             if (!string.IsNullOrEmpty(targetSec)) player.GiveNamedItem(targetSec);
+
+            if (pawn.LeftHanded != wasLeftHand)
+            {
+                pawn.LeftHanded = wasLeftHand;
+                Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bLeftHanded");
+            }
 
             if (currentArmor > 0)
             {
