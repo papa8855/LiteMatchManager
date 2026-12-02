@@ -6,7 +6,9 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -57,6 +59,7 @@ public sealed class EloPlayerResult
 public sealed class EloReportPayload
 {
     [JsonPropertyName("api_key")] public string ApiKey { get; set; } = "";
+    [JsonPropertyName("match_id")] public string MatchId { get; set; } = "";
     [JsonPropertyName("map_name")] public string MapName { get; set; } = "";
     [JsonPropertyName("mode")] public string Mode { get; set; } = "1v1";
     [JsonPropertyName("target_score")] public int TargetScore { get; set; } = 30;
@@ -136,26 +139,68 @@ internal partial class EloJsonContext : JsonSerializerContext
 public partial class LiteMatchManager
 {
     private static readonly HttpClient SharedHttpClient = CreateHttpClient();
+    private static readonly System.Net.Http.Headers.MediaTypeHeaderValue JsonMediaType = new("application/json");
+
     private static HttpClient CreateHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             MaxConnectionsPerServer = 6,
-            ConnectTimeout = TimeSpan.FromSeconds(5)
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+            AutomaticDecompression = DecompressionMethods.All,
+            ConnectCallback = static async (context, cancellationToken) =>
+            {
+                IPAddress[] addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken).ConfigureAwait(false);
+                if (addresses.Length == 0)
+                    throw new SocketException((int)SocketError.HostNotFound);
+
+                Exception? lastException = null;
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    bool wantIpv4 = (pass == 0);
+                    for (int i = 0; i < addresses.Length; i++)
+                    {
+                        IPAddress ip = addresses[i];
+                        bool isIpv4 = ip.AddressFamily == AddressFamily.InterNetwork;
+                        if (isIpv4 != wantIpv4) continue;
+
+                        var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                        {
+                            NoDelay = true
+                        };
+                        try
+                        {
+                            await socket.ConnectAsync(new IPEndPoint(ip, context.DnsEndPoint.Port), cancellationToken).ConfigureAwait(false);
+                            return new NetworkStream(socket, ownsSocket: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            socket.Dispose();
+                            lastException = ex;
+                            if (cancellationToken.IsCancellationRequested) throw;
+                        }
+                    }
+                }
+                throw lastException ?? new SocketException((int)SocketError.HostNotFound);
+            }
         };
-        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+
+        var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(10),
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+        };
+        client.DefaultRequestHeaders.ExpectContinue = false;
         client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
         return client;
     }
 
-    private static async Task<T?> FetchJsonZeroGcAsync<T>(string url, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    private static async Task<T?> ReadJsonZeroGcAsync<T>(HttpContent content, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
     {
-        using var response = await SharedHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode) return default;
-
-        await using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        await using var stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
         try
         {
@@ -180,6 +225,33 @@ public partial class LiteMatchManager
         }
     }
 
+    private static async Task<T?> FetchJsonZeroGcAsync<T>(string url, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    {
+        using var response = await SharedHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode) return default;
+        return await ReadJsonZeroGcAsync(response.Content, typeInfo).ConfigureAwait(false);
+    }
+
+    private static async Task<(bool Ok, HttpStatusCode StatusCode, T? Data)> PostJsonZeroGcAsync<T>(string url, byte[] jsonBytes, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            Content = new ByteArrayContent(jsonBytes)
+        };
+        request.Content.Headers.ContentType = JsonMediaType;
+
+        using var response = await SharedHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            return (false, response.StatusCode, default);
+        }
+
+        var data = await ReadJsonZeroGcAsync(response.Content, typeInfo).ConfigureAwait(false);
+        return (true, response.StatusCode, data);
+    }
+
     private const sbyte PremierRankType = 11; // CS2 Premier 優先權數字牌模式
 
     private readonly ConcurrentDictionary<ulong, string> _playerRankClanTag = new();
@@ -200,13 +272,24 @@ public partial class LiteMatchManager
 
     private bool _hasSubmittedElo = false;
 
+    private sealed class TopCacheEntry(List<EloTopPlayerItem> items, long expireTick)
+    {
+        public readonly List<EloTopPlayerItem> Items = items;
+        public readonly long ExpireTick = expireTick;
+    }
+
     private const float RankQueryCooldownSeconds = 60.0f;
+    private const long RankCacheTtlMs = 300_000;
+    private const long TopCacheTtlMs = 180_000;
+
     private readonly Dictionary<ulong, float> _rankQueryCooldown = new(64);
-    private readonly ConcurrentDictionary<ulong, (EloQueryResponse Data, float ExpireTime)> _rankMemoryCache = new();
+    private readonly ConcurrentDictionary<ulong, (EloQueryResponse Data, long ExpireTick)> _rankMemoryCache = new();
+    private readonly ConcurrentDictionary<ulong, Lazy<Task<EloQueryResponse?>>> _inflightRankQueries = new();
 
     private readonly Dictionary<ulong, float> _topQueryCooldown = new(64);
-    private List<EloTopPlayerItem>? _topMemoryCache = null;
-    private float _topCacheExpireTime = 0f;
+    private volatile TopCacheEntry? _topMemoryCache = null;
+    private readonly object _topFetchLock = new();
+    private Task<List<EloTopPlayerItem>?>? _inflightTopTask = null;
 
     // 由主程式 OnConfigParsed 呼叫：根據 EloSystemEnabled 與 ShowTabEloScore 開關決定啟用或關閉對應功能
     private void OnEloConfigParsed(LiteMatchConfig config)
@@ -239,9 +322,10 @@ public partial class LiteMatchManager
         _postMatchDisconnected.Clear();
         _rankQueryCooldown.Clear();
         _rankMemoryCache.Clear();
+        _inflightRankQueries.Clear();
         _topQueryCooldown.Clear();
         _topMemoryCache = null;
-        _topCacheExpireTime = 0f;
+        lock (_topFetchLock) { _inflightTopTask = null; }
         _hasSubmittedElo = false;
     }
 
@@ -414,7 +498,6 @@ public partial class LiteMatchManager
         if (string.IsNullOrWhiteSpace(Config.EloSettings.StatsApiUrl)) return;
 
         ulong steamId = player.SteamID;
-        float now = Server.CurrentTime;
 
         if (_playerRankClanTag.ContainsKey(steamId) && _playerEloScore.ContainsKey(steamId))
         {
@@ -435,11 +518,9 @@ public partial class LiteMatchManager
             {
                 if (!Config.EloSettings.EloSystemEnabled) return;
 
-                string url = $"{apiUrl}?action=query&steamid={steamId}";
-                var result = await FetchJsonZeroGcAsync(url, EloJsonContext.Default.EloQueryResponse).ConfigureAwait(false);
+                var result = await GetOrStartRankQueryAsync(steamId, apiUrl, maxRetries: 2, logError: false).ConfigureAwait(false);
                 if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled) return;
 
-                _rankMemoryCache[steamId] = (result, now + 120.0f);
                 _playerRankClanTag[steamId] = result.Found ? GetConfiguredClanTagByElo(result.Elo) : "";
                 // 未定級玩家設為 0，不顯示任何牌子
                 _playerEloScore[steamId] = result.Found ? Math.Max(1, result.Elo) : 0;
@@ -454,12 +535,67 @@ public partial class LiteMatchManager
         });
     }
 
+    private Task<EloQueryResponse?> GetOrStartRankQueryAsync(ulong steamId, string apiUrl, int maxRetries, bool logError)
+    {
+        var lazy = _inflightRankQueries.GetOrAdd(steamId, id =>
+        {
+            Lazy<Task<EloQueryResponse?>>? self = null;
+            self = new Lazy<Task<EloQueryResponse?>>(() => ExecuteRankQueryWithCleanupAsync(id, apiUrl, maxRetries, logError, self!));
+            return self;
+        });
+        return lazy.Value;
+    }
+
+    private async Task<EloQueryResponse?> ExecuteRankQueryWithCleanupAsync(ulong steamId, string apiUrl, int maxRetries, bool logError, Lazy<Task<EloQueryResponse?>> selfEntry)
+    {
+        try
+        {
+            for (int attempt = 1; attempt <= maxRetries; attempt++)
+            {
+                try
+                {
+                    if (!Config.EloSettings.EloSystemEnabled) return null;
+
+                    string url = $"{apiUrl}?action=query&steamid={steamId}";
+                    var result = await FetchJsonZeroGcAsync(url, EloJsonContext.Default.EloQueryResponse).ConfigureAwait(false);
+                    if (result is { Success: true })
+                    {
+                        _rankMemoryCache[steamId] = (result, Environment.TickCount64 + RankCacheTtlMs);
+                        return result;
+                    }
+
+                    if (attempt < maxRetries)
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (attempt < maxRetries)
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                    }
+                    else if (logError)
+                    {
+                        Console.WriteLine($"[LiteMatchManager] Rank Query Error: {ex.Message}");
+                    }
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            _inflightRankQueries.TryRemove(KeyValuePair.Create(steamId, selfEntry));
+        }
+    }
+
     private void RemovePlayerClanTagCache(ulong steamId)
     {
         if (!Config.EloSettings.EloSystemEnabled) return;
         _playerRankClanTag.TryRemove(steamId, out _);
         _playerEloScore.TryRemove(steamId, out _);
         _fetchingClanTags.TryRemove(steamId, out _);
+        _rankMemoryCache.TryRemove(steamId, out _);
     }
 
     // 僅歸零擊殺/死亡/爆頭計數，用於 live.cfg 正式開局瞬間清除熱身過渡期殘留人頭
@@ -515,7 +651,6 @@ public partial class LiteMatchManager
             _rankMemoryCache.Clear();
             _topQueryCooldown.Clear();
             _topMemoryCache = null;
-            _topCacheExpireTime = 0f;
         }
     }
 
@@ -610,7 +745,6 @@ public partial class LiteMatchManager
         _penalizedLeavers.Add(sid);
         _rankMemoryCache.TryRemove(sid, out _);
         _topMemoryCache = null;
-        _topCacheExpireTime = 0f;
 
         int kills = _matchKills.GetValueOrDefault(sid);
         int deaths = _matchDeaths.GetValueOrDefault(sid);
@@ -661,11 +795,8 @@ public partial class LiteMatchManager
             {
                 if (!Config.EloSettings.EloSystemEnabled) return;
 
-                using var content = new ByteArrayContent(jsonBytes);
-                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-
-                using var response = await SharedHttpClient.PostAsync(apiUrl, content).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
+                var (ok, _, result) = await PostJsonZeroGcAsync(apiUrl, jsonBytes, EloJsonContext.Default.EloReportResponse).ConfigureAwait(false);
+                if (!ok)
                 {
                     if (attempt < maxRetries)
                     {
@@ -675,8 +806,6 @@ public partial class LiteMatchManager
                     return;
                 }
 
-                byte[] resBytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                var result = JsonSerializer.Deserialize(resBytes.AsSpan(), EloJsonContext.Default.EloReportResponse);
                 if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled) return;
 
                 Server.NextFrame(() =>
@@ -854,7 +983,6 @@ public partial class LiteMatchManager
             if (ulong.TryParse(losersList[i].SteamId.AsSpan(), out ulong id)) _rankMemoryCache.TryRemove(id, out _);
         }
         _topMemoryCache = null;
-        _topCacheExpireTime = 0f;
 
         var firstWinner = winnersList[0];
         var firstLoser = losersList[0];
@@ -862,6 +990,7 @@ public partial class LiteMatchManager
         var payload = new EloReportPayload
         {
             ApiKey        = Config.EloSettings.StatsApiKey,
+            MatchId       = Guid.NewGuid().ToString("N"),
             MapName       = Server.MapName ?? "Unknown",
             Mode          = _liveMatchTargetPlayers == 4 ? "2v2" : "1v1",
             TargetScore   = Config.MatchSettings.FinalMatchWinScore,
@@ -922,14 +1051,14 @@ public partial class LiteMatchManager
         _rankQueryCooldown[sId] = now + RankQueryCooldownSeconds;
         string pName = player.PlayerName ?? "Player";
 
-        if (_rankMemoryCache.TryGetValue(sId, out var cached) && now < cached.ExpireTime && (cached.ExpireTime - now) <= 125.0f)
+        if (_rankMemoryCache.TryGetValue(sId, out var cached) && Environment.TickCount64 < cached.ExpireTick)
         {
             PrintPlayerRankToPrivateChat(player, pName, cached.Data);
             return;
         }
 
         string apiUrl = Config.EloSettings.StatsApiUrl;
-        _ = Task.Run(() => QueryPlayerRankAsync(sId, pName, apiUrl, now));
+        _ = Task.Run(() => QueryPlayerRankAsync(sId, pName, apiUrl));
     }
 
     private void PrintTopPlayersToPrivateChat(CCSPlayerController player, List<EloTopPlayerItem>? topPlayers)
@@ -968,67 +1097,103 @@ public partial class LiteMatchManager
 
         _topQueryCooldown[sId] = now + RankQueryCooldownSeconds;
 
-        if (_topMemoryCache != null && now < _topCacheExpireTime && (_topCacheExpireTime - now) <= 125.0f)
+        var cachedTop = _topMemoryCache;
+        if (cachedTop != null && Environment.TickCount64 < cachedTop.ExpireTick)
         {
-            PrintTopPlayersToPrivateChat(player, _topMemoryCache);
+            PrintTopPlayersToPrivateChat(player, cachedTop.Items);
             return;
         }
 
         string apiUrl = Config.EloSettings.StatsApiUrl;
-        _ = Task.Run(() => QueryTopRankAsync(sId, apiUrl, now));
+        _ = Task.Run(() => QueryTopRankAsync(sId, apiUrl));
     }
 
-    private async Task QueryTopRankAsync(ulong steamId, string apiUrl, float queryTime)
+    private Task<List<EloTopPlayerItem>?> GetOrStartTopQueryAsync(string apiUrl)
+    {
+        lock (_topFetchLock)
+        {
+            if (_inflightTopTask == null || _inflightTopTask.IsCompleted)
+            {
+                _inflightTopTask = FetchTopRankFromApiAsync(apiUrl);
+            }
+            return _inflightTopTask;
+        }
+    }
+
+    private async Task<List<EloTopPlayerItem>?> FetchTopRankFromApiAsync(string apiUrl)
+    {
+        const int maxRetries = 2;
+        try
+        {
+            for (int attempt = 1; attempt <= maxRetries; attempt++)
+            {
+                try
+                {
+                    if (!Config.EloSettings.EloSystemEnabled) return null;
+
+                    string url = $"{apiUrl}?action=top";
+                    var result = await FetchJsonZeroGcAsync(url, EloJsonContext.Default.EloTopResponse).ConfigureAwait(false);
+                    if (result is { Success: true })
+                    {
+                        var list = result.TopPlayers ?? [];
+                        _topMemoryCache = new TopCacheEntry(list, Environment.TickCount64 + TopCacheTtlMs);
+                        return list;
+                    }
+
+                    if (attempt < maxRetries)
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (attempt < maxRetries)
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        Console.WriteLine($"[LiteMatchManager] Top Query Error: {ex.Message}");
+                    }
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            lock (_topFetchLock)
+            {
+                _inflightTopTask = null;
+            }
+        }
+    }
+
+    private async Task QueryTopRankAsync(ulong steamId, string apiUrl)
     {
         if (!Config.EloSettings.EloSystemEnabled) return;
 
-        const int maxRetries = 2;
-        for (int attempt = 1; attempt <= maxRetries; attempt++)
+        var topPlayers = await GetOrStartTopQueryAsync(apiUrl).ConfigureAwait(false);
+        if (topPlayers == null || !Config.EloSettings.EloSystemEnabled)
         {
-            try
-            {
-                string url = $"{apiUrl}?action=top";
-                var result = await FetchJsonZeroGcAsync(url, EloJsonContext.Default.EloTopResponse).ConfigureAwait(false);
-                if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled)
-                {
-                    if (attempt < maxRetries) { await Task.Delay(500).ConfigureAwait(false); continue; }
-                    Server.NextFrame(() => _topQueryCooldown.Remove(steamId));
-                    return;
-                }
-
-                _topMemoryCache = result.TopPlayers ?? [];
-                _topCacheExpireTime = queryTime + 60.0f;
-
-                Server.NextFrame(() =>
-                {
-                    if (_isServerShuttingDown || !Config.EloSettings.EloSystemEnabled) return;
-
-                    ReadOnlySpan<CCSPlayerController> players = CollectionsMarshal.AsSpan(_serverPlayersCache);
-                    for (int i = 0; i < players.Length; i++)
-                    {
-                        var p = players[i];
-                        if (p is { IsValid: true, Handle: not 0, SteamID: var sid } && sid == steamId)
-                        {
-                            PrintTopPlayersToPrivateChat(p, _topMemoryCache);
-                            break;
-                        }
-                    }
-                });
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt < maxRetries)
-                {
-                    await Task.Delay(500).ConfigureAwait(false);
-                }
-                else
-                {
-                    Console.WriteLine($"[LiteMatchManager] Top Query Error: {ex.Message}");
-                    Server.NextFrame(() => _topQueryCooldown.Remove(steamId));
-                }
-            }
+            Server.NextFrame(() => _topQueryCooldown.Remove(steamId));
+            return;
         }
+
+        Server.NextFrame(() =>
+        {
+            if (_isServerShuttingDown || !Config.EloSettings.EloSystemEnabled) return;
+
+            ReadOnlySpan<CCSPlayerController> players = CollectionsMarshal.AsSpan(_serverPlayersCache);
+            for (int i = 0; i < players.Length; i++)
+            {
+                var p = players[i];
+                if (p is { IsValid: true, Handle: not 0, SteamID: var sid } && sid == steamId)
+                {
+                    PrintTopPlayersToPrivateChat(p, topPlayers);
+                    break;
+                }
+            }
+        });
     }
 
     private async Task SendEloReportAsync(string apiUrl, EloReportPayload payload)
@@ -1044,13 +1209,10 @@ public partial class LiteMatchManager
             {
                 if (!Config.EloSettings.EloSystemEnabled) return;
 
-                using var content = new ByteArrayContent(jsonBytes);
-                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-
-                using var response = await SharedHttpClient.PostAsync(apiUrl, content).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
+                var (ok, statusCode, result) = await PostJsonZeroGcAsync(apiUrl, jsonBytes, EloJsonContext.Default.EloReportResponse).ConfigureAwait(false);
+                if (!ok)
                 {
-                    Console.WriteLine($"[LiteMatchManager] Elo API HTTP Status Error ({(int)response.StatusCode}), Attempt {attempt}/{maxRetries}");
+                    Console.WriteLine($"[LiteMatchManager] Elo API HTTP Status Error ({(int)statusCode}), Attempt {attempt}/{maxRetries}");
                     if (attempt < maxRetries)
                     {
                         await Task.Delay(1000).ConfigureAwait(false);
@@ -1059,8 +1221,6 @@ public partial class LiteMatchManager
                     return;
                 }
 
-                byte[] resBytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                var result = JsonSerializer.Deserialize(resBytes.AsSpan(), EloJsonContext.Default.EloReportResponse);
                 if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled) return;
 
                 if (result.Winners is { Count: > 0 } && result.Losers is { Count: > 0 })
@@ -1129,55 +1289,31 @@ public partial class LiteMatchManager
     }
 
     // 【純私訊模式】：僅更新查詢快取並私訊本人，不修改 TAB 積分快取亦不觸發計分板揭露
-    private async Task QueryPlayerRankAsync(ulong steamId, string playerName, string apiUrl, float queryTime)
+    private async Task QueryPlayerRankAsync(ulong steamId, string playerName, string apiUrl)
     {
         if (!Config.EloSettings.EloSystemEnabled) return;
 
-        const int maxRetries = 2;
-        for (int attempt = 1; attempt <= maxRetries; attempt++)
+        var result = await GetOrStartRankQueryAsync(steamId, apiUrl, maxRetries: 2, logError: true).ConfigureAwait(false);
+        if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled)
         {
-            try
-            {
-                string url = $"{apiUrl}?action=query&steamid={steamId}";
-                var result = await FetchJsonZeroGcAsync(url, EloJsonContext.Default.EloQueryResponse).ConfigureAwait(false);
-                if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled)
-                {
-                    if (attempt < maxRetries) { await Task.Delay(500).ConfigureAwait(false); continue; }
-                    Server.NextFrame(() => _rankQueryCooldown.Remove(steamId));
-                    return;
-                }
-
-                _rankMemoryCache[steamId] = (result, queryTime + 120.0f);
-
-                Server.NextFrame(() =>
-                {
-                    if (_isServerShuttingDown || !Config.EloSettings.EloSystemEnabled) return;
-
-                    ReadOnlySpan<CCSPlayerController> players = CollectionsMarshal.AsSpan(_serverPlayersCache);
-                    for (int i = 0; i < players.Length; i++)
-                    {
-                        var p = players[i];
-                        if (p is { IsValid: true, Handle: not 0, SteamID: var sid } && sid == steamId)
-                        {
-                            PrintPlayerRankToPrivateChat(p, playerName, result);
-                            break;
-                        }
-                    }
-                });
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (attempt < maxRetries)
-                {
-                    await Task.Delay(500).ConfigureAwait(false);
-                }
-                else
-                {
-                    Console.WriteLine($"[LiteMatchManager] Rank Query Error: {ex.Message}");
-                    Server.NextFrame(() => _rankQueryCooldown.Remove(steamId));
-                }
-            }
+            Server.NextFrame(() => _rankQueryCooldown.Remove(steamId));
+            return;
         }
+
+        Server.NextFrame(() =>
+        {
+            if (_isServerShuttingDown || !Config.EloSettings.EloSystemEnabled) return;
+
+            ReadOnlySpan<CCSPlayerController> players = CollectionsMarshal.AsSpan(_serverPlayersCache);
+            for (int i = 0; i < players.Length; i++)
+            {
+                var p = players[i];
+                if (p is { IsValid: true, Handle: not 0, SteamID: var sid } && sid == steamId)
+                {
+                    PrintPlayerRankToPrivateChat(p, playerName, result);
+                    break;
+                }
+            }
+        });
     }
 }
