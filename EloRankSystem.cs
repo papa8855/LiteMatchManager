@@ -82,6 +82,8 @@ public sealed class EloReportPayload
 public sealed class EloReportResponse
 {
     [JsonPropertyName("success")] public bool Success { get; set; }
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("duplicate")] public bool Duplicate { get; set; }
     [JsonPropertyName("mode")] public string Mode { get; set; } = "1v1";
 
     [JsonPropertyName("winner_old_elo")] public int WinnerOldElo { get; set; }
@@ -407,6 +409,9 @@ public partial class LiteMatchManager
             return;
 
         if (_serverPlayersCache.Count == 0) return;
+
+        // 先於同幀同步玩家實體的 CompetitiveRanking 記憶體數值，再發送揭露封包確保 100% 同幀到位
+        MaintainScoreboardRanksMemory();
 
         try
         {
@@ -965,8 +970,15 @@ public partial class LiteMatchManager
         int totalLoserKills = 0;
         for (int i = 0; i < losersList.Count; i++) totalLoserKills += losersList[i].Kills;
 
-        if ((totalLoserKills < 3 && loserScore <= 1) ||
-            (_liveMatchTargetPlayers == 4 && totalLoserKills < 5 && loserScore <= 1))
+        bool is2v2Mode = _liveMatchTargetPlayers == 4;
+        int targetScore = Config.MatchSettings.FinalMatchWinScore;
+        int minAbsoluteLoserKills = is2v2Mode ? (targetScore >= 20 ? 3 : 2) : (targetScore >= 20 ? 2 : 1);
+        int minWinnerKills = Math.Max(3, winnerScore / 2);
+
+        if (totalLoserKills < minAbsoluteLoserKills ||
+            (totalLoserKills < 3 && loserScore <= 1) ||
+            (is2v2Mode && totalLoserKills < 5 && loserScore <= 2) ||
+            totalWinnerKills < minWinnerKills)
         {
             Server.PrintToChatAll($" {_cachedPrefix} {ChatColors.Orange}偵 測 到 本 場 無 效 數 據，本 場 不 計 入 排 位 積 分");
             return;
@@ -1018,7 +1030,7 @@ public partial class LiteMatchManager
         {
             player.PrintToChat($" {_cachedPrefix} {ChatColors.Gold}{playerName} {ChatColors.White} | 目前段位：{ChatColors.LightBlue}{result.RankTitle} {ChatColors.White} | 初始積分：{ChatColors.Lime}900");
             player.PrintToChat($" {_cachedPrefix} {ChatColors.White}戰績狀態：{ChatColors.Grey}尚未完成 30 回合排位定級賽");
-            player.PrintToCenter($"段位：尚未定級 (30回合定級賽中)");
+            player.PrintToCenter($"段位：尚未定級 ( 30 回合定級賽中 )");
         }
         else
         {
@@ -1221,7 +1233,30 @@ public partial class LiteMatchManager
                     return;
                 }
 
-                if (result is not { Success: true } || !Config.EloSettings.EloSystemEnabled) return;
+                if (!Config.EloSettings.EloSystemEnabled) return;
+                if (result is not { Success: true })
+                {
+                    if (result is { Duplicate: true }) return;
+
+                    string rejectMsg = result?.Message ?? "";
+                    bool isInvalidDataReject =
+                        rejectMsg.Contains("Anti-boost", StringComparison.OrdinalIgnoreCase) ||
+                        rejectMsg.Contains("valid criteria", StringComparison.OrdinalIgnoreCase);
+
+                    Server.NextFrame(() =>
+                    {
+                        if (_isServerShuttingDown || !Config.EloSettings.EloSystemEnabled) return;
+                        if (isInvalidDataReject)
+                        {
+                            Server.PrintToChatAll($" {_cachedPrefix} {ChatColors.Orange}偵 測 到 本 場 無 效 數 據，本 場 不 計 入 排 位 積 分");
+                        }
+                        else
+                        {
+                            Server.PrintToChatAll($" {_cachedPrefix} {ChatColors.Orange}排 位 積 分 結 算 異 常，本 場 暫 未 計 入 積 分");
+                        }
+                    });
+                    return;
+                }
 
                 if (result.Winners is { Count: > 0 } && result.Losers is { Count: > 0 })
                 {
